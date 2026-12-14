@@ -54,15 +54,16 @@ separate terminals) won't stomp on each other's kubeconfig.
 source ./hack/e2e/setup-testbed-env.sh <testbedInfo.json> --e2e
 ```
 
-On an isolated testbed you can skip `testbedInfo.json` entirely: pass the jumphost (gateway) address with `--gateway-ip` and provide the vCenter credentials through the environment (`VC_URL`, `VC_ROOT_PASSWORD`, optionally `VC_ROOT_USERNAME`, `VC_VIM_USERNAME`, `VC_VIM_PASSWORD`), plus the jumphost login in `E2E_JUMPHOST_USERNAME` / `E2E_JUMPHOST_PASSWORD`:
+To run without a `testbedInfo.json`, set everything in the environment and omit the source argument. vCenter comes from `VC_URL` and `VC_ROOT_PASSWORD` (optionally `VC_ROOT_USERNAME`, `VC_ROOT_OLD_PASSWORD`, `VC_VIM_USERNAME`, `VC_VIM_PASSWORD`). On an isolated testbed, also set `E2E_JUMPHOST_IP` (its presence marks the testbed isolated when there is no JSON) with `E2E_JUMPHOST_USERNAME` / `E2E_JUMPHOST_PASSWORD`:
 
 ```bash
 VC_URL=<vcenter-ip> VC_ROOT_PASSWORD=<password> \
-E2E_JUMPHOST_USERNAME=<user> E2E_JUMPHOST_PASSWORD=<password> \
-  source ./hack/e2e/setup-testbed-env.sh --gateway-ip <jumphost-ip> --e2e
+E2E_JUMPHOST_IP=<jumphost-ip> E2E_JUMPHOST_USERNAME=<user> \
+E2E_JUMPHOST_PASSWORD=<password> \
+  source ./hack/e2e/setup-testbed-env.sh --e2e
 ```
 
-`--gateway-ip` forces isolated mode and takes precedence over a jumphost found in a testbed JSON, if one is also given. Note that without a testbed JSON the networking topology defaults to `vds`; set `NETWORK` explicitly for an NSX testbed.
+Without a testbed JSON the networking topology defaults to `vds`; set `NETWORK` explicitly for an NSX testbed.
 
 2. **Running Tests**
 
@@ -401,7 +402,7 @@ Required connectivity failures (jumphost login, tunnel to vCenter) stop setup wi
 | `E2E_ISOLATED` | `true`/`false` forces isolated mode on or off instead of auto-detecting it |
 | `E2E_STOP_TUNNEL` | `true` stops the tunnel when `run-e2e.sh` exits (default on when `TEST_CALLBACK_URL` is set) |
 | `E2E_JUMPHOST_IP`, `E2E_JUMPHOST_USERNAME`, `E2E_JUMPHOST_PASSWORD` | Override the jumphost found in the testbed JSON |
-| `setup-testbed-env.sh --gateway-ip IP` | Jumphost address for an isolated testbed; with `VC_URL`/`VC_ROOT_PASSWORD` in the environment, no `testbedInfo.json` is needed |
+| `VC_URL`, `VC_ROOT_PASSWORD` | vCenter address and root password; used instead of a testbed JSON when the source argument is omitted |
 
 ### Jenkins Files Mirror
 

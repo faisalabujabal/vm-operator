@@ -23,6 +23,12 @@
 #   source ./hack/e2e/setup-testbed-env.sh ./testbedinfo.json --e2e
 #   eval "$(./hack/e2e/setup-testbed-env.sh ./testbedinfo.json --e2e)"
 #
+#   # Isolated testbed without a testbedinfo.json: pass the jumphost (gateway)
+#   # address and supply the vCenter credentials through the environment:
+#   VC_URL=10.1.2.3 VC_ROOT_PASSWORD=secret \
+#   E2E_JUMPHOST_USERNAME=root E2E_JUMPHOST_PASSWORD=secret \
+#     source ./hack/e2e/setup-testbed-env.sh --gateway-ip 198.51.100.7 --e2e
+#
 
 # ---------------------------------------------------------------------------
 # Source detection.
@@ -305,6 +311,44 @@ _parse_vc_credentials() {
 }
 
 # ---------------------------------------------------------------------------
+# _load_env_testbed
+#
+# Used instead of _load_testbed/_parse_vc_credentials when no testbed source is
+# given (--gateway-ip). Populates an empty testbed document so the helpers that
+# read testbed_info/testbed_data see no entries, and takes the vCenter
+# credentials from the environment:
+#   VC_URL (or VCSA_IP), VC_ROOT_PASSWORD   — required
+#   VC_ROOT_USERNAME      (default: root)
+#   VC_ROOT_OLD_PASSWORD  (optional, tried first for gateway SSH)
+#   VC_VIM_USERNAME       (default: administrator@vsphere.local)
+#   VC_VIM_PASSWORD       (default: VC_ROOT_PASSWORD)
+# Populates the same vc_* variables as _parse_vc_credentials.
+# ---------------------------------------------------------------------------
+_load_env_testbed() {
+    testbed_data='{}'
+    testbed_info='{}'
+    _jq() { jq -r "$@" <<< "${testbed_info}"; }
+
+    vc_url="${VC_URL:-${VCSA_IP:-}}"
+    vc_root_password="${VC_ROOT_PASSWORD:-}"
+    vc_root_old_password="${VC_ROOT_OLD_PASSWORD:-}"
+    vc_root_username="${VC_ROOT_USERNAME:-root}"
+    vc_vim_username="${VC_VIM_USERNAME:-administrator@vsphere.local}"
+    vc_vim_password="${VC_VIM_PASSWORD:-${vc_root_password}}"
+
+    if [[ -z "${vc_url}" ]]; then
+        _err "No testbed source given and VC_URL is not set; pass a testbedinfo.json or set VC_URL"
+        return 1
+    fi
+    if [[ -z "${vc_root_password}" ]]; then
+        _err "No testbed source given and VC_ROOT_PASSWORD is not set"
+        return 1
+    fi
+    _log "Testbed data: none (vCenter from environment)"
+    _log "vCenter: ${vc_url}  (SSH: ${vc_root_username}, vSphere API: ${vc_vim_username})"
+}
+
+# ---------------------------------------------------------------------------
 # _parse_pykmip_server
 #
 # Reads testbed_info (via _jq) and populates pykmip_ip, pykmip_username,
@@ -472,27 +516,38 @@ _reset_isolated_state() {
 # ---------------------------------------------------------------------------
 _setup_isolated_connectivity() {
     local -r testbed_source="$1"
+    # Non-empty when --gateway-ip was given: the jumphost address is supplied
+    # directly, so isolation is assumed and no testbed JSON is needed.
+    local -r gateway_ip="$2"
     mgmt_ip_prefix="10." mgmt_cidr="10.0.0.0/8"
     typeset -f _iso_is_isolated >/dev/null 2>&1 || return 0
 
     local reason
-    case "${E2E_ISOLATED:-}" in
-        true|1|false|0) reason="forced by E2E_ISOLATED=${E2E_ISOLATED}" ;;
-        *)  local prefix jump=no
-            prefix="$(_iso_network_prefix "${testbed_info}")"
-            [[ -n "${prefix}" ]] || prefix="$(_iso_network_prefix "${testbed_data}")"
-            if [[ -n "$(_iso_jumphost_entry "${testbed_info}")" || -n "$(_iso_jumphost_entry "${testbed_data}")" ]]; then
-                jump=yes
-            fi
-            reason="vCenter ${vc_url}; isolated network prefix \"${prefix:-none}\"; jumphost entry in network list: ${jump}" ;;
-    esac
-    if ! _iso_is_isolated "${vc_url}" "${testbed_info}" "${testbed_data}"; then
-        _log "Testbed is NOT isolated (${reason}); connecting directly"
-        return 0
+    if [[ -n "${gateway_ip}" ]]; then
+        reason="jumphost given with --gateway-ip ${gateway_ip}"
+    else
+        case "${E2E_ISOLATED:-}" in
+            true|1|false|0) reason="forced by E2E_ISOLATED=${E2E_ISOLATED}" ;;
+            *)  local prefix jump=no
+                prefix="$(_iso_network_prefix "${testbed_info}")"
+                [[ -n "${prefix}" ]] || prefix="$(_iso_network_prefix "${testbed_data}")"
+                if [[ -n "$(_iso_jumphost_entry "${testbed_info}")" || -n "$(_iso_jumphost_entry "${testbed_data}")" ]]; then
+                    jump=yes
+                fi
+                reason="vCenter ${vc_url}; isolated network prefix \"${prefix:-none}\"; jumphost entry in network list: ${jump}" ;;
+        esac
+        if ! _iso_is_isolated "${vc_url}" "${testbed_info}" "${testbed_data}"; then
+            _log "Testbed is NOT isolated (${reason}); connecting directly"
+            return 0
+        fi
     fi
 
     _log "Testbed is ISOLATED (${reason}); connecting through a jumphost tunnel"
     local iso_jump_ip iso_jump_user iso_jump_password
+    # --gateway-ip takes precedence over E2E_JUMPHOST_IP for this run only:
+    # a local shadows the environment variable for the isolated.sh helpers
+    # called below, and nothing is exported.
+    local E2E_JUMPHOST_IP="${gateway_ip:-${E2E_JUMPHOST_IP:-}}"
     _iso_parse_jumphost "${testbed_info}" "${testbed_data}" || return 1
     _ensure_sshpass
 
@@ -873,23 +928,50 @@ _setup_e2e() {
 # without leaking them into the caller's environment.
 # ---------------------------------------------------------------------------
 _main() {
-    local testbed_source="" enable_e2e=false
+    local testbed_source="" enable_e2e=false gateway_ip=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --e2e)    enable_e2e=true; shift ;;
+            --gateway-ip)
+                if [[ $# -lt 2 || -z "$2" ]]; then
+                    _err "--gateway-ip requires an address (use --help)"; return 1
+                fi
+                gateway_ip="$2"; shift 2 ;;
+            --gateway-ip=*)
+                gateway_ip="${1#--gateway-ip=}"; shift
+                if [[ -z "${gateway_ip}" ]]; then
+                    _err "--gateway-ip requires an address (use --help)"; return 1
+                fi ;;
             --help|-h)
                 cat >&2 <<'EOF'
-Usage: setup-testbed-env.sh TESTBED_SOURCE [OPTIONS]
+Usage: setup-testbed-env.sh [TESTBED_SOURCE] [OPTIONS]
 
 Arguments:
-  TESTBED_SOURCE  Path to a local testbedinfo.json file or an HTTP(S) URL
+  TESTBED_SOURCE  Path to a local testbedinfo.json file or an HTTP(S) URL.
+                  Optional when --gateway-ip is given.
 
 Options:
+  --gateway-ip IP  Isolated testbed: the jumphost (gateway) address to tunnel
+                   through. Forces isolated mode. Without TESTBED_SOURCE the
+                   vCenter is taken from the environment (see below), so no
+                   testbedinfo.json is needed. The jumphost login comes from
+                   E2E_JUMPHOST_USERNAME / E2E_JUMPHOST_PASSWORD when no
+                   testbedinfo.json supplies them.
   --e2e       Also export KUBECONFIG as E2E_KUBECONFIG_PATH, install
               kubectl-vsphere, set up the squid HTTP proxy, and configure
               KMS key providers
   -h, --help  Show this help and exit
+
+Environment (required when TESTBED_SOURCE is omitted):
+  VC_URL (or VCSA_IP)     vCenter address
+  VC_ROOT_PASSWORD        vCenter root (SSH) password
+  VC_ROOT_USERNAME        SSH user (default: root)
+  VC_ROOT_OLD_PASSWORD    Previous root password, tried first for gateway SSH
+  VC_VIM_USERNAME         vSphere API user (default: administrator@vsphere.local)
+  VC_VIM_PASSWORD         vSphere API password (default: VC_ROOT_PASSWORD)
+  E2E_JUMPHOST_USERNAME / E2E_JUMPHOST_PASSWORD
+                          Jumphost login when no testbedinfo.json is given
 
 Examples:
   # Print export lines to stdout (copy/paste or eval):
@@ -899,6 +981,11 @@ Examples:
   # Source into the current shell:
   source ./hack/e2e/setup-testbed-env.sh ./testbedinfo.json
   source ./hack/e2e/setup-testbed-env.sh ./testbedinfo.json --e2e
+
+  # Isolated testbed, no testbedinfo.json:
+  VC_URL=10.1.2.3 VC_ROOT_PASSWORD=secret \
+  E2E_JUMPHOST_USERNAME=root E2E_JUMPHOST_PASSWORD=secret \
+    source ./hack/e2e/setup-testbed-env.sh --gateway-ip 198.51.100.7 --e2e
 EOF
                 return 0
                 ;;
@@ -909,9 +996,9 @@ EOF
 
     _log "=== VM Operator E2E Testbed Environment Setup ==="
 
-    if [[ -z "${testbed_source}" ]]; then
-        _err "Testbed source is required."
-        _err "Usage: setup-testbed-env.sh TESTBED_SOURCE [--e2e]"
+    if [[ -z "${testbed_source}" && -z "${gateway_ip}" ]]; then
+        _err "Testbed source is required (or pass --gateway-ip for an isolated testbed without testbedinfo.json)."
+        _err "Usage: setup-testbed-env.sh [TESTBED_SOURCE] [--gateway-ip IP] [--e2e]"
         return 1
     fi
 
@@ -923,12 +1010,16 @@ EOF
     local mgmt_ip_prefix="10." mgmt_cidr="10.0.0.0/8"
     local pykmip_ip="" pykmip_username="" pykmip_password=""
 
-    _load_testbed "${testbed_source}"  || return
-    _parse_vc_credentials              || return
+    if [[ -n "${testbed_source}" ]]; then
+        _load_testbed "${testbed_source}"  || return
+        _parse_vc_credentials              || return
+    else
+        _load_env_testbed                  || return
+    fi
     _parse_pykmip_server
     _export_common_vars
     _reset_isolated_state
-    _setup_isolated_connectivity "${testbed_source}" || return
+    _setup_isolated_connectivity "${testbed_source}" "${gateway_ip}" || return
     _fetch_supervisor_access "${enable_e2e}" || return
 
     # Export WCP/supervisor under both naming conventions used in the test suite.
@@ -950,7 +1041,7 @@ EOF
     # ------------------------------------------------------------------
     _log ""
     _log "=== Setup Complete ==="
-    _log "Source:    ${testbed_source}"
+    _log "Source:    ${testbed_source:-none (vCenter from environment, jumphost ${gateway_ip:-n/a})}"
     if [[ "${enable_e2e}" == "true" ]]; then
         _log "E2E setup: enabled"
     else
@@ -960,7 +1051,7 @@ EOF
     if [[ "${_SOURCED}" == "false" ]]; then
         _log ""
         _log "The export lines above have been printed to stdout."
-        _log "Apply with:  eval \"\$(${0} ${testbed_source}${enable_e2e:+ --e2e})\""
+        _log "Apply with:  eval \"\$(${0} ${testbed_source}${gateway_ip:+ --gateway-ip ${gateway_ip}}${enable_e2e:+ --e2e})\""
     else
         _log ""
         _log "  VC_URL / VCSA_IP:           ${VC_URL}"

@@ -1,0 +1,317 @@
+#!/usr/bin/env bash
+# © Broadcom. All Rights Reserved.
+# The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Registry of Nimbus testbeds authorized for E2E runs. Debug testbeds are
+# never registered; only testbeds that are explicitly registered here may be
+# locked for E2E, renewed automatically, or deployed to.
+#
+# State lives OUTSIDE the repo (per user, per machine):
+#   ${VMOP_NIMBUS_HOME:-~/.config/vmop-nimbus}/testbeds/<name>.json  registry entry
+#   ${VMOP_NIMBUS_HOME:-~/.config/vmop-nimbus}/locks/<name>/owner.json  lock
+#
+# Commands:
+#   register <name> [--location L] [--testbed-info FILE] [--capability C]...
+#                   [--force]         Authorize a testbed for E2E (validates it
+#                                     exists in Nimbus and caches its expiry)
+#   unregister <name>                 Remove a testbed from the registry
+#   list                              Registered testbeds, expiry, lock holder
+#   info <name>                       Full cached entry as JSON
+#   refresh [<name>]                  Re-read expiry from Nimbus for one/all
+#   lock <name> [--ttl-hours N]       Take the E2E lock (fails if held)
+#   unlock <name> [--force]           Release the lock (owner only w/o --force)
+#   set-version <name> KEY=VALUE...   Record deployed versions, e.g.
+#                                     vm_operator_image=..., crds=...
+#   renew-due [--dry-run]             Extend leases of testbeds inside the
+#                                     renewal window (cron/launchd target)
+#
+# Renewal policy (Nimbus constraint: a lease can only be extended when it is
+# within 1 week of expiring, and can be pushed out to at most 2 weeks from
+# now). Tunables:
+#   VMOP_NIMBUS_RENEW_WINDOW_DAYS  default 7   renew when remaining < this
+#   VMOP_NIMBUS_RENEW_LEASE_DAYS   default 14  lease length requested, from now
+#   VMOP_NIMBUS_LOCK_TTL_HOURS     default 4   default lock lifetime
+#   VMOP_NIMBUS_SESSION            lock owner id (default: CLAUDE_SESSION_ID or pid)
+#   NIMBUS_CTL                     path to nimbus-ctl wrapper (default: sibling script)
+#
+# Expiry parsing: the field names in `nimbus-ctl --testbed list -F json` are
+# not yet verified against a live pod; see _extract_expiry. Verify before
+# relying on renew-due.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+NIMBUS_HOME="${VMOP_NIMBUS_HOME:-${HOME}/.config/vmop-nimbus}"
+TESTBEDS_DIR="${NIMBUS_HOME}/testbeds"
+LOCKS_DIR="${NIMBUS_HOME}/locks"
+RENEW_WINDOW_DAYS="${VMOP_NIMBUS_RENEW_WINDOW_DAYS:-7}"
+RENEW_LEASE_DAYS="${VMOP_NIMBUS_RENEW_LEASE_DAYS:-14}"
+DEFAULT_LOCK_TTL_HOURS="${VMOP_NIMBUS_LOCK_TTL_HOURS:-4}"
+NIMBUS_CTL="${NIMBUS_CTL:-${SCRIPT_DIR}/nimbus-ctl.sh}"
+
+_die()  { printf 'Error: %s\n' "$*" >&2; exit 1; }
+_warn() { printf 'Warning: %s\n' "$*" >&2; }
+
+_session() {
+    printf '%s' "${VMOP_NIMBUS_SESSION:-${CLAUDE_SESSION_ID:-pid$$}}"
+}
+
+_now() { date +%s; }
+
+# Accepts epoch seconds or an ISO-8601 timestamp; prints epoch seconds.
+_to_epoch() {
+    local v="$1"
+    if [[ "${v}" =~ ^[0-9]+$ ]]; then
+        printf '%s' "${v}"
+        return
+    fi
+    date -d "${v}" +%s 2>/dev/null \
+        || python3 -c 'import datetime,sys
+print(int(datetime.datetime.fromisoformat(sys.argv[1].replace("Z","+00:00")).timestamp()))' "${v}" \
+        || _die "cannot parse timestamp: ${v}"
+}
+
+_fmt_epoch() { date -r "$1" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || date -d "@$1" '+%Y-%m-%d %H:%M %Z'; }
+
+_entry_file() { printf '%s/%s.json' "${TESTBEDS_DIR}" "$1"; }
+
+_require_registered() {
+    [[ -f "$(_entry_file "$1")" ]] || _die "testbed '$1' is not registered; run: testbed-registry.sh register $1"
+}
+
+# Pull the testbed's JSON object out of `nimbus-ctl --testbed list -F json`.
+_nimbus_testbed_json() {
+    local name="$1" listing
+    listing="$("${NIMBUS_CTL}" --testbed list -F json)" \
+        || _die "nimbus-ctl --testbed list failed (is Okta auth valid?)"
+    jq -c --arg n "${name}" '
+        (if type == "array" then . else (.testbeds // []) end)
+        | map(select((.name // .testbedName // .testbed_name) == $n))
+        | first // empty' <<< "${listing}"
+}
+
+# Expiry field candidates, most specific first. Unverified against live output.
+_extract_expiry() {
+    jq -r '.leaseExpiration // .lease_expiration // .expiration // .expires // .leaseEnd // empty' <<< "$1"
+}
+
+_extract_expiry_epoch() {
+    local raw
+    raw="$(_extract_expiry "$1")"
+    [[ -n "${raw}" ]] || _die "no lease expiry field found in nimbus output; check _extract_expiry"
+    _to_epoch "${raw}"
+}
+
+cmd_register() {
+    local name="${1:-}"; shift || true
+    [[ -n "${name}" ]] || _die "usage: register <name> [--location L] [--testbed-info FILE] [--capability C]... [--force]"
+    local location="" info_file="" force=false
+    local -a caps=()
+    while (($#)); do
+        case "$1" in
+            --location)     location="$2"; shift 2 ;;
+            --testbed-info) info_file="$2"; shift 2 ;;
+            --capability)   caps+=("$2"); shift 2 ;;
+            --force)        force=true; shift ;;
+            *) _die "unknown option: $1" ;;
+        esac
+    done
+
+    local entry_file; entry_file="$(_entry_file "${name}")"
+    if [[ -f "${entry_file}" && "${force}" != true ]]; then
+        _die "'${name}' already registered (use --force to overwrite)"
+    fi
+
+    local json; json="$(_nimbus_testbed_json "${name}")"
+    [[ -n "${json}" ]] || _die "testbed '${name}' not found in Nimbus; refusing to register a non-existent testbed"
+
+    local expiry; expiry="$(_extract_expiry_epoch "${json}")"
+    local caps_json; caps_json="$(printf '%s\n' "${caps[@]:-}" | jq -R . | jq -sc 'map(select(. != ""))')"
+
+    mkdir -p "${TESTBEDS_DIR}"
+    local tmp; tmp="$(mktemp "${TESTBEDS_DIR}/.tmp.XXXXXX")"
+    jq -n \
+        --arg name "${name}" \
+        --arg location "${location}" \
+        --arg info "${info_file}" \
+        --argjson expires "${expiry}" \
+        --argjson caps "${caps_json}" \
+        --argjson registered "$(_now)" \
+        '{name:$name, location:$location, testbed_info:$info,
+          expires_at:$expires, capabilities:$caps,
+          versions:{}, registered_at:$registered, authorized:true}' > "${tmp}"
+    mv "${tmp}" "${entry_file}"
+    printf 'Registered %s (expires %s)\n' "${name}" "$(_fmt_epoch "${expiry}")"
+}
+
+cmd_unregister() {
+    local name="$1"
+    _require_registered "${name}"
+    [[ -d "${LOCKS_DIR}/${name}" ]] && _die "'${name}' is locked; unlock it first"
+    rm -f "$(_entry_file "${name}")"
+    printf 'Unregistered %s\n' "${name}"
+}
+
+cmd_list() {
+    mkdir -p "${TESTBEDS_DIR}"
+    local f name exp lock_note
+    printf '%-28s %-18s %-10s %s\n' NAME EXPIRES LOCK CAPABILITIES
+    for f in "${TESTBEDS_DIR}"/*.json; do
+        [[ -e "${f}" ]] || { echo "(no testbeds registered)"; return 0; }
+        name="$(jq -r .name "${f}")"
+        exp="$(_fmt_epoch "$(jq -r .expires_at "${f}")")"
+        lock_note="free"
+        if [[ -f "${LOCKS_DIR}/${name}/owner.json" ]]; then
+            lock_note="$(jq -r '.session' "${LOCKS_DIR}/${name}/owner.json")"
+        fi
+        printf '%-28s %-18s %-10s %s\n' "${name}" "${exp}" "${lock_note}" \
+            "$(jq -r '.capabilities | join(",")' "${f}")"
+    done
+}
+
+cmd_info() {
+    _require_registered "$1"
+    jq . "$(_entry_file "$1")"
+}
+
+cmd_refresh() {
+    local target="${1:-}" f name json
+    for f in "${TESTBEDS_DIR}"/*.json; do
+        [[ -e "${f}" ]] || return 0
+        name="$(jq -r .name "${f}")"
+        if [[ -n "${target}" && "${target}" != "${name}" ]]; then
+            continue
+        fi
+        json="$(_nimbus_testbed_json "${name}")"
+        if [[ -z "${json}" ]]; then
+            _warn "${name} no longer exists in Nimbus"
+            continue
+        fi
+        jq --argjson e "$(_extract_expiry_epoch "${json}")" '.expires_at=$e' "${f}" > "${f}.tmp" && mv "${f}.tmp" "${f}"
+        printf '%s expires %s\n' "${name}" "$(_fmt_epoch "$(jq -r .expires_at "${f}")")"
+    done
+}
+
+cmd_lock() {
+    local name="$1"; shift
+    local ttl_hours="${DEFAULT_LOCK_TTL_HOURS}"
+    while (($#)); do
+        case "$1" in
+            --ttl-hours) ttl_hours="$2"; shift 2 ;;
+            *) _die "unknown option: $1" ;;
+        esac
+    done
+    _require_registered "${name}"
+    mkdir -p "${LOCKS_DIR}"
+
+    local dir="${LOCKS_DIR}/${name}" now session
+    now="$(_now)"; session="$(_session)"
+
+    if ! mkdir "${dir}" 2>/dev/null; then
+        local holder expires
+        holder="$(jq -r .session "${dir}/owner.json" 2>/dev/null || echo unknown)"
+        expires="$(jq -r .expires_at "${dir}/owner.json" 2>/dev/null || echo 0)"
+        if [[ "${holder}" == "${session}" ]]; then
+            echo "Already locked by this session"
+            return 0
+        fi
+        if (( now < expires )); then
+            _die "'${name}' is locked by ${holder} until $(_fmt_epoch "${expires}")"
+        fi
+        _warn "stale lock held by ${holder} (expired $(_fmt_epoch "${expires}")); taking over"
+        rm -rf "${dir}"
+        mkdir "${dir}" 2>/dev/null || _die "lost lock race for '${name}'; retry"
+    fi
+
+    jq -n --arg s "${session}" --argjson now "${now}" --argjson exp "$((now + ttl_hours * 3600))" \
+        '{session:$s, acquired_at:$now, expires_at:$exp}' > "${dir}/owner.json"
+    printf 'Locked %s until %s\n' "${name}" "$(_fmt_epoch "$((now + ttl_hours * 3600))")"
+}
+
+cmd_unlock() {
+    local name="$1" force="${2:-}"
+    local dir="${LOCKS_DIR}/${name}"
+    [[ -d "${dir}" ]] || { echo "'${name}' is not locked"; return 0; }
+    local holder; holder="$(jq -r .session "${dir}/owner.json" 2>/dev/null || echo unknown)"
+    if [[ "${holder}" != "$(_session)" && "${force}" != "--force" ]]; then
+        _die "'${name}' is held by ${holder}; use --force to release anyway"
+    fi
+    rm -rf "${dir}"
+    printf 'Unlocked %s\n' "${name}"
+}
+
+cmd_set_version() {
+    local name="$1"; shift
+    _require_registered "${name}"
+    local f; f="$(_entry_file "${name}")"
+    local kv key val
+    for kv in "$@"; do
+        key="${kv%%=*}"; val="${kv#*=}"
+        [[ "${key}" != "${kv}" ]] || _die "expected KEY=VALUE, got: ${kv}"
+        jq --arg k "${key}" --arg v "${val}" '.versions[$k]=$v' "${f}" > "${f}.tmp" && mv "${f}.tmp" "${f}"
+    done
+    jq -c .versions "${f}"
+}
+
+# Extends leases for testbeds inside the renewal window. Safe to run often:
+# a testbed outside the window is left alone, and a failed extension is
+# reported and retried on the next run.
+cmd_renew_due() {
+    local dry_run=false
+    [[ "${1:-}" == "--dry-run" ]] && dry_run=true
+    mkdir -p "${TESTBEDS_DIR}"
+    local f name json now remaining_days rc=0
+    now="$(_now)"
+    for f in "${TESTBEDS_DIR}"/*.json; do
+        [[ -e "${f}" ]] || { echo "No registered testbeds"; return 0; }
+        name="$(jq -r .name "${f}")"
+        json="$(_nimbus_testbed_json "${name}")"
+        if [[ -z "${json}" ]]; then
+            _warn "${name} not found in Nimbus; skipping"
+            rc=1
+            continue
+        fi
+        local exp; exp="$(_extract_expiry_epoch "${json}")"
+        jq --argjson e "${exp}" '.expires_at=$e' "${f}" > "${f}.tmp" && mv "${f}.tmp" "${f}"
+        remaining_days=$(( (exp - now) / 86400 ))
+        if (( exp - now >= RENEW_WINDOW_DAYS * 86400 )); then
+            printf '%s: %s days left, outside %s-day window; skip\n' "${name}" "${remaining_days}" "${RENEW_WINDOW_DAYS}"
+            continue
+        fi
+        if [[ "${dry_run}" == true ]]; then
+            printf '%s: %s days left; would extend to %s days from now\n' "${name}" "${remaining_days}" "${RENEW_LEASE_DAYS}"
+            continue
+        fi
+        if "${NIMBUS_CTL}" --lease "${RENEW_LEASE_DAYS}" --fromNow --testbed extend-lease "${name}"; then
+            printf '%s: extended to %s days from now\n' "${name}" "${RENEW_LEASE_DAYS}"
+        else
+            _warn "${name}: lease extension failed; will retry on next run"
+            rc=1
+        fi
+    done
+    return "${rc}"
+}
+
+usage() {
+    sed -n '/^# Commands:/,/^# Renewal policy/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+main() {
+    local cmd="${1:-}"; shift || true
+    case "${cmd}" in
+        register)    cmd_register "$@" ;;
+        unregister)  cmd_unregister "${1:?name required}" ;;
+        list)        cmd_list ;;
+        info)        cmd_info "${1:?name required}" ;;
+        refresh)     cmd_refresh "${1:-}" ;;
+        lock)        cmd_lock "${1:?name required}" "${@:2}" ;;
+        unlock)      cmd_unlock "${1:?name required}" "${2:-}" ;;
+        set-version) cmd_set_version "${1:?name required}" "${@:2}" ;;
+        renew-due)   cmd_renew_due "${1:-}" ;;
+        ""|-h|--help|help) usage ;;
+        *) _die "unknown command: ${cmd} (see --help)" ;;
+    esac
+}
+
+main "$@"

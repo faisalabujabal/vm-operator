@@ -80,6 +80,21 @@ _require_registered() {
     [[ -f "$(_entry_file "$1")" ]] || _die "testbed '$1' is not registered; run: testbed-registry.sh register $1"
 }
 
+# Reads a testbedInfo.json from a local path or an HTTP(S) URL. URL responses
+# are cached under the registry home so later runs can read them offline.
+_read_testbed_info() {
+    local src="$1"
+    if [[ "${src}" == http://* || "${src}" == https://* ]]; then
+        local key cache
+        key="$(printf '%s' "${src}" | shasum -a 256 | cut -c1-16)"
+        cache="${NIMBUS_HOME}/info/${key}.json"
+        mkdir -p "${NIMBUS_HOME}/info"
+        curl -fsS -o "${cache}" "${src}" || _die "cannot fetch testbedInfo from ${src}"
+        src="${cache}"
+    fi
+    jq -c . "${src}" || _die "testbedInfo is not valid JSON: ${src}"
+}
+
 # Pull the testbed's JSON object out of `nimbus-ctl --testbed list -F json`.
 _nimbus_testbed_json() {
     local name="$1" listing
@@ -126,6 +141,19 @@ cmd_register() {
     local json; json="$(_nimbus_testbed_json "${name}")"
     [[ -n "${json}" ]] || _die "testbed '${name}' not found in Nimbus; refusing to register a non-existent testbed"
 
+    # Pod, location, and testbed ID come from testbedInfo.json when provided.
+    local pod="" testbed_id="" info_name=""
+    if [[ -n "${info_file}" ]]; then
+        local info; info="$(_read_testbed_info "${info_file}")"
+        info_name="$(jq -r '.name // empty' <<< "${info}")"
+        [[ -z "${location}" ]] && location="$(jq -r '.nimbusLocation // empty' <<< "${info}")"
+        pod="$(jq -r '.podname // empty' <<< "${info}")"
+        testbed_id="$(jq -r '.testbedID // empty' <<< "${info}")"
+        if [[ -n "${info_name}" && "${info_name}" != "${name}" ]]; then
+            _warn "testbedInfo name '${info_name}' differs from registered name '${name}'"
+        fi
+    fi
+
     local expiry; expiry="$(_extract_expiry_epoch "${json}")"
     local caps_json; caps_json="$(printf '%s\n' "${caps[@]:-}" | jq -R . | jq -sc 'map(select(. != ""))')"
 
@@ -134,12 +162,14 @@ cmd_register() {
     jq -n \
         --arg name "${name}" \
         --arg location "${location}" \
+        --arg pod "${pod}" \
+        --arg testbed_id "${testbed_id}" \
         --arg info "${info_file}" \
         --argjson expires "${expiry}" \
         --argjson caps "${caps_json}" \
         --argjson registered "$(_now)" \
-        '{name:$name, location:$location, testbed_info:$info,
-          expires_at:$expires, capabilities:$caps,
+        '{name:$name, location:$location, pod:$pod, testbed_id:$testbed_id,
+          testbed_info:$info, expires_at:$expires, capabilities:$caps,
           versions:{}, registered_at:$registered, authorized:true}' > "${tmp}"
     mv "${tmp}" "${entry_file}"
     printf 'Registered %s (expires %s)\n' "${name}" "$(_fmt_epoch "${expiry}")"

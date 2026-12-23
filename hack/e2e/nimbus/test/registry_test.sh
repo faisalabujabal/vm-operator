@@ -119,6 +119,55 @@ check "failed extension makes renew-due exit nonzero (retried later)" \
 check "unregister refuses a locked testbed" \
     bash -c "bash '${REG}' lock vmop-e2e-b >/dev/null && ! bash '${REG}' unregister vmop-e2e-b >/dev/null 2>&1; bash '${REG}' unlock vmop-e2e-b >/dev/null"
 
+# register reads pod, location and testbed ID from testbedInfo.json.
+cat > "${WORK}/testbedInfo.json" <<'EOF'
+{"name":"vmop-e2e-a","podname":"lvn-cm5w1-vc1","nimbusLocation":"lvn","testbedID":"YAaPLOn"}
+EOF
+reg register vmop-e2e-a --testbed-info "${WORK}/testbedInfo.json" --force >/dev/null
+check "register reads pod, location and testbed ID from testbedInfo" \
+    bash -c "jq -e '.pod==\"lvn-cm5w1-vc1\" and .location==\"lvn\" and .testbed_id==\"YAaPLOn\"' '${VMOP_NIMBUS_HOME}/testbeds/vmop-e2e-a.json' >/dev/null"
+
+# nimbus-ctl.sh: token exchange against a local stand-in for the Broadcom token endpoint.
+PORT_FILE="${WORK}/port"
+cat > "${WORK}/token_server.py" <<'EOF'
+import http.server, json, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("content-length", 0)))
+        ok = self.headers.get("authorization", "") == "Basic b"
+        body = json.dumps({"access_token": "tok-abc"} if ok else {"error": "invalid_client"}).encode()
+        self.send_response(200 if ok else 401)
+        self.send_header("content-type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+open(sys.argv[1], "w").write(str(srv.server_port))
+srv.serve_forever()
+EOF
+python3 "${WORK}/token_server.py" "${PORT_FILE}" &
+SERVER_PID=$!
+trap 'kill ${SERVER_PID} 2>/dev/null; rm -rf "${WORK}"' EXIT
+for _ in $(seq 50); do [[ -s "${PORT_FILE}" ]] && break; sleep 0.1; done
+WRAP="${HERE}/../nimbus-ctl.sh"
+cat > "${WORK}/fake-ctl-bin" <<'EOF'
+#!/usr/bin/env bash
+echo "jwt=${NIMBUS_JWT_ACCESS_TOKEN:-missing}"
+EOF
+chmod +x "${WORK}/fake-ctl-bin"
+
+check "nimbus-ctl wrapper exchanges the refresh token for an access token" \
+    bash -c "NIMBUS_CTL_BIN='${WORK}/fake-ctl-bin' NIMBUS_TOKEN_URL=http://127.0.0.1:$(cat "${PORT_FILE}")/token NIMBUS_BEARER_TOKEN=b NIMBUS_REFRESH_TOKEN=r NIMBUS_JWT_ACCESS_TOKEN= bash '${WRAP}' | grep -qx 'jwt=tok-abc'"
+
+check "nimbus-ctl wrapper keeps an access token that is already set" \
+    bash -c "NIMBUS_CTL_BIN='${WORK}/fake-ctl-bin' NIMBUS_JWT_ACCESS_TOKEN=preset bash '${WRAP}' | grep -qx 'jwt=preset'"
+
+check "nimbus-ctl wrapper fails clearly when the token request is rejected" \
+    bash -c "! NIMBUS_CTL_BIN='${WORK}/fake-ctl-bin' NIMBUS_TOKEN_URL=http://127.0.0.1:$(cat "${PORT_FILE}")/token NIMBUS_BEARER_TOKEN=wrong NIMBUS_REFRESH_TOKEN=r NIMBUS_JWT_ACCESS_TOKEN= bash '${WRAP}' 2>'${WORK}/err' ; grep -q invalid_client '${WORK}/err'"
+
+check "nimbus-ctl wrapper fails when no credentials are present" \
+    bash -c "! env -u NIMBUS_JWT_ACCESS_TOKEN -u NIMBUS_BEARER_TOKEN -u NIMBUS_REFRESH_TOKEN NIMBUS_CTL_BIN='${WORK}/fake-ctl-bin' bash '${WRAP}' >/dev/null 2>&1"
+
 echo
 echo "passed: ${PASS}  failed: ${FAIL}"
 [[ "${FAIL}" -eq 0 ]]

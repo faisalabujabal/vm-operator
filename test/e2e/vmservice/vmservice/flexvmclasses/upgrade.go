@@ -138,6 +138,9 @@ var deviceLegacyCase = legacyCase{
 	Build: func(className string) wcp.VMClassSpec {
 		return wcp.VMClassSpec{
 			ID: className, CPUCount: new(2), MemoryMB: new(2048),
+			// vCenter requires a full memory reservation for a class with
+			// vGPU or passthrough devices.
+			MemoryReservation: new(100),
 			Devices: wcp.VirtualDevices{
 				// Two vGPUs of one profile are safe: vCenter's wcpsvc writes
 				// classes through v1alpha1 (vmclass_kube.go builds a

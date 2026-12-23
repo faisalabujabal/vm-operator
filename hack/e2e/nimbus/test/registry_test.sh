@@ -24,6 +24,10 @@ export FAKE_EXTEND_RC=0
 cat > "${NIMBUS_CTL}" <<'EOF'
 #!/usr/bin/env bash
 if [[ "$*" == *"--testbed list"* ]]; then
+    if [[ "$*" != *"--nimbus "* ]]; then
+        echo "unscoped list: pass --nimbus <pod>" >&2
+        exit 3
+    fi
     cat "${FAKE_LIST}"
     exit 0
 fi
@@ -37,15 +41,22 @@ EOF
 chmod +x "${NIMBUS_CTL}"
 
 NOW="$(date +%s)"
-DAY=86400
 # epoch-based expiry values: 3 days, 30 days remaining.
+# Mirrors the real `nimbus-ctl --testbed list -F json` shape: a banner line,
+# then json_info -> <pod> -> <testbedID> -> {name, lease}.
 write_list() {
-    cat > "${FAKE_LIST}" <<EOF
-[
-  {"name":"vmop-e2e-a","leaseExpiration":$((NOW + 3 * DAY))},
-  {"name":"vmop-e2e-b","leaseExpiration":$((NOW + 30 * DAY))}
-]
-EOF
+    python3 - "${FAKE_LIST}" "${NOW}" <<'PY'
+import datetime, json, sys
+path, now = sys.argv[1], int(sys.argv[2])
+def lease(days):
+    t = datetime.datetime.fromtimestamp(now + days * 86400, datetime.timezone.utc)
+    return t.strftime("%Y-%m-%d %H:%M:%S +0000")
+doc = {"json_info": {"lvn-cm5w1-vc1": {
+    "AAAAAAA": {"name": "vmop-e2e-a", "lease": lease(3)},
+    "BBBBBBB": {"name": "vmop-e2e-b", "lease": lease(30)}}}}
+with open(path, "w") as f:
+    f.write(".\n" + "=" * 80 + "\n\n" + json.dumps(doc) + "\n")
+PY
 }
 write_list
 
@@ -61,15 +72,18 @@ check() {
 reg() { bash "${REG}" "$@"; }
 
 check "register rejects a testbed Nimbus does not know" \
+    bash -c "! bash '${REG}' register vmop-missing --pod lvn-cm5w1-vc1 >/dev/null 2>&1"
+
+check "register requires a pod, so Nimbus is never scanned unscoped" \
     bash -c "! bash '${REG}' register vmop-missing >/dev/null 2>&1"
 
 check "register a known testbed with capabilities" \
-    reg register vmop-e2e-a --location sc --capability vds --capability vmservice
+    reg register vmop-e2e-a --pod lvn-cm5w1-vc1 --location sc --capability vds --capability vmservice
 
 check "register refuses to overwrite without --force" \
     bash -c "! bash '${REG}' register vmop-e2e-a >/dev/null 2>&1"
 
-reg register vmop-e2e-b --location sc >/dev/null
+reg register vmop-e2e-b --pod lvn-cm5w1-vc1 --location sc >/dev/null
 
 check "registry entry is authorized and caches expiry" \
     bash -c "jq -e '.authorized==true and .expires_at>0' '${VMOP_NIMBUS_HOME}/testbeds/vmop-e2e-a.json' >/dev/null"

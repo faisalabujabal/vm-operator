@@ -41,8 +41,12 @@ Let `R=hack/e2e/nimbus/testbed-registry.sh` from the repo root.
 1. **Check the registry.** `$R list` shows expiry, lock holder, and
    capabilities. `$R info <name>` shows the full entry, including versions.
 2. **Register (once per testbed, with approval).**
-   `$R register <name> --location sc --testbed-info <path-or-url> --capability vds --capability vmservice`
-   Registration fails if Nimbus does not know the testbed.
+   `$R register <name> --testbed-info <path-or-url> --capability vds --capability vmservice`
+   The pod, location, and testbed ID come from testbedInfo.json. Pass `--pod`
+   to override. Registration fails if Nimbus does not know the testbed in that
+   pod.
+   Every nimbus-ctl call is scoped with `--nimbus <pod>`. Never run an
+   unscoped `list`: it scans every pod and is much slower.
 3. **Renew if due.** `$R renew-due` extends any lease within the 7-day window
    to 14 days from now. Run `$R renew-due --dry-run` to preview. Testbeds
    outside the window are left alone.

@@ -12,7 +12,7 @@
 #   ${VMOP_NIMBUS_HOME:-~/.config/vmop-nimbus}/locks/<name>/owner.json  lock
 #
 # Commands:
-#   register <name> [--location L] [--testbed-info FILE] [--capability C]...
+#   register <name> [--pod P] [--location L] [--testbed-info FILE] [--capability C]...
 #                   [--force]         Authorize a testbed for E2E (validates it
 #                                     exists in Nimbus and caches its expiry)
 #   unregister <name>                 Remove a testbed from the registry
@@ -35,9 +35,7 @@
 #   VMOP_NIMBUS_SESSION            lock owner id (default: CLAUDE_SESSION_ID or pid)
 #   NIMBUS_CTL                     path to nimbus-ctl wrapper (default: sibling script)
 #
-# Expiry parsing: the field names in `nimbus-ctl --testbed list -F json` are
-# not yet verified against a live pod; see _extract_expiry. Verify before
-# relying on renew-due.
+# Expiry is read from the `lease` field of `nimbus-ctl --testbed list -F json`.
 
 set -euo pipefail
 
@@ -96,19 +94,25 @@ _read_testbed_info() {
 }
 
 # Pull the testbed's JSON object out of `nimbus-ctl --testbed list -F json`.
+# Always scoped with --nimbus <pod>: an unscoped list scans every pod and is
+# much slower.
 _nimbus_testbed_json() {
-    local name="$1" listing
-    listing="$("${NIMBUS_CTL}" --testbed list -F json)" \
+    local name="$1" pod="$2" listing
+    [[ -n "${pod}" ]] || _die "no pod recorded for '${name}'; register it with --pod or --testbed-info"
+    listing="$("${NIMBUS_CTL}" --nimbus "${pod}" --testbed list -F json)" \
         || _die "nimbus-ctl --testbed list failed (is Okta auth valid?)"
+    # nimbus-ctl prints a banner before the JSON; keep only the JSON part.
+    listing="$(sed -n '/^{/,$p' <<< "${listing}")"
+    # Shape: json_info -> <pod> -> <testbedID> -> {name, lease, ...}
     jq -c --arg n "${name}" '
-        (if type == "array" then . else (.testbeds // []) end)
-        | map(select((.name // .testbedName // .testbed_name) == $n))
+        [.json_info // {} | .. | objects | select(has("name") and has("lease"))]
+        | map(select(.name == $n))
         | first // empty' <<< "${listing}"
 }
 
-# Expiry field candidates, most specific first. Unverified against live output.
+# Lease expiry, e.g. "2026-12-24 06:29:08 +0000" (verified against live output).
 _extract_expiry() {
-    jq -r '.leaseExpiration // .lease_expiration // .expiration // .expires // .leaseEnd // empty' <<< "$1"
+    jq -r '.lease // empty' <<< "$1"
 }
 
 _extract_expiry_epoch() {
@@ -121,10 +125,11 @@ _extract_expiry_epoch() {
 cmd_register() {
     local name="${1:-}"; shift || true
     [[ -n "${name}" ]] || _die "usage: register <name> [--location L] [--testbed-info FILE] [--capability C]... [--force]"
-    local location="" info_file="" force=false
+    local location="" info_file="" force=false pod=""
     local -a caps=()
     while (($#)); do
         case "$1" in
+            --pod)          pod="$2"; shift 2 ;;
             --location)     location="$2"; shift 2 ;;
             --testbed-info) info_file="$2"; shift 2 ;;
             --capability)   caps+=("$2"); shift 2 ;;
@@ -138,21 +143,22 @@ cmd_register() {
         _die "'${name}' already registered (use --force to overwrite)"
     fi
 
-    local json; json="$(_nimbus_testbed_json "${name}")"
-    [[ -n "${json}" ]] || _die "testbed '${name}' not found in Nimbus; refusing to register a non-existent testbed"
-
     # Pod, location, and testbed ID come from testbedInfo.json when provided.
-    local pod="" testbed_id="" info_name=""
+    # --pod overrides the pod from testbedInfo.
+    local testbed_id="" info_name=""
     if [[ -n "${info_file}" ]]; then
         local info; info="$(_read_testbed_info "${info_file}")"
         info_name="$(jq -r '.name // empty' <<< "${info}")"
         [[ -z "${location}" ]] && location="$(jq -r '.nimbusLocation // empty' <<< "${info}")"
-        pod="$(jq -r '.podname // empty' <<< "${info}")"
+        [[ -z "${pod}" ]] && pod="$(jq -r '.podname // empty' <<< "${info}")"
         testbed_id="$(jq -r '.testbedID // empty' <<< "${info}")"
         if [[ -n "${info_name}" && "${info_name}" != "${name}" ]]; then
             _warn "testbedInfo name '${info_name}' differs from registered name '${name}'"
         fi
     fi
+
+    local json; json="$(_nimbus_testbed_json "${name}" "${pod}")"
+    [[ -n "${json}" ]] || _die "testbed '${name}' not found in pod '${pod}'; refusing to register a non-existent testbed"
 
     local expiry; expiry="$(_extract_expiry_epoch "${json}")"
     local caps_json; caps_json="$(printf '%s\n' "${caps[@]:-}" | jq -R . | jq -sc 'map(select(. != ""))')"
@@ -213,7 +219,7 @@ cmd_refresh() {
         if [[ -n "${target}" && "${target}" != "${name}" ]]; then
             continue
         fi
-        json="$(_nimbus_testbed_json "${name}")"
+        json="$(_nimbus_testbed_json "${name}" "$(jq -r '.pod // empty' "${f}")")"
         if [[ -z "${json}" ]]; then
             _warn "${name} no longer exists in Nimbus"
             continue
@@ -291,12 +297,13 @@ cmd_renew_due() {
     local dry_run=false
     [[ "${1:-}" == "--dry-run" ]] && dry_run=true
     mkdir -p "${TESTBEDS_DIR}"
-    local f name json now remaining_days rc=0
+    local f name pod json now remaining_days rc=0
     now="$(_now)"
     for f in "${TESTBEDS_DIR}"/*.json; do
         [[ -e "${f}" ]] || { echo "No registered testbeds"; return 0; }
         name="$(jq -r .name "${f}")"
-        json="$(_nimbus_testbed_json "${name}")"
+        pod="$(jq -r '.pod // empty' "${f}")"
+        json="$(_nimbus_testbed_json "${name}" "${pod}")"
         if [[ -z "${json}" ]]; then
             _warn "${name} not found in Nimbus; skipping"
             rc=1
@@ -313,7 +320,7 @@ cmd_renew_due() {
             printf '%s: %s days left; would extend to %s days from now\n' "${name}" "${remaining_days}" "${RENEW_LEASE_DAYS}"
             continue
         fi
-        if "${NIMBUS_CTL}" --lease "${RENEW_LEASE_DAYS}" --fromNow --testbed extend-lease "${name}"; then
+        if "${NIMBUS_CTL}" --nimbus "${pod}" --lease "${RENEW_LEASE_DAYS}" --fromNow --testbed extend-lease "${name}"; then
             printf '%s: extended to %s days from now\n' "${name}" "${RENEW_LEASE_DAYS}"
         else
             _warn "${name}: lease extension failed; will retry on next run"

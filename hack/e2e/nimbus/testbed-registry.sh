@@ -39,7 +39,7 @@
 #   VMOP_NIMBUS_RENEW_WINDOW_DAYS  default 7   renew when remaining < this
 #   VMOP_NIMBUS_RENEW_LEASE_DAYS   default 14  lease length requested, from now
 #   VMOP_NIMBUS_LOCK_TTL_HOURS     default 4   default lock lifetime
-#   VMOP_NIMBUS_SESSION            lock owner id (default: CLAUDE_SESSION_ID or pid)
+#   VMOP_NIMBUS_SESSION            lock owner id (default: CLAUDE_CODE_SESSION_ID, else pid)
 #   NIMBUS_CTL                     path to nimbus-ctl wrapper (default: sibling script)
 #
 # Expiry is read from the `lease` field of `nimbus-ctl --testbed list -F json`.
@@ -58,8 +58,12 @@ NIMBUS_CTL="${NIMBUS_CTL:-${SCRIPT_DIR}/nimbus-ctl.sh}"
 _die()  { printf 'Error: %s\n' "$*" >&2; exit 1; }
 _warn() { printf 'Warning: %s\n' "$*" >&2; }
 
+# Owner identity must be stable across separate registry invocations, so
+# lock and unlock from one agent session match. Claude Code exposes
+# CLAUDE_CODE_SESSION_ID. A bare shell falls back to its pid, which only
+# matches within that shell; set VMOP_NIMBUS_SESSION to pin it.
 _session() {
-    printf '%s' "${VMOP_NIMBUS_SESSION:-${CLAUDE_SESSION_ID:-pid$$}}"
+    printf '%s' "${VMOP_NIMBUS_SESSION:-${CLAUDE_CODE_SESSION_ID:-pid$$}}"
 }
 
 _now() { date +%s; }

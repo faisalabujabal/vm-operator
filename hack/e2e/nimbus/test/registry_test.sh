@@ -203,6 +203,10 @@ check "holder re-locking extends the lease instead of failing" \
 check "--force reset releases an abandoned lock and reports the displaced holder" \
     bash -c "out=\$(VMOP_NIMBUS_SESSION=session-b bash '${REG}' unlock vmop-e2e-a --force 2>&1); grep -q 'force-releasing lock held by' <<< \"\$out\" && test ! -d '${VMOP_NIMBUS_HOME}/locks/vmop-e2e-a'"
 
+# Separate processes in the same agent session must share lock ownership.
+check "unlock from a separate process in the same session succeeds" \
+    bash -c "unset VMOP_NIMBUS_SESSION; export CLAUDE_CODE_SESSION_ID=agent-1; bash '${REG}' lock vmop-e2e-b >/dev/null && bash '${REG}' unlock vmop-e2e-b >/dev/null 2>&1"
+
 echo
 echo "passed: ${PASS}  failed: ${FAIL}"
 [[ "${FAIL}" -eq 0 ]]

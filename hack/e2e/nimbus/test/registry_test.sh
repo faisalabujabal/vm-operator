@@ -182,6 +182,27 @@ check "nimbus-ctl wrapper fails clearly when the token request is rejected" \
 check "nimbus-ctl wrapper fails when no credentials are present" \
     bash -c "! env -u NIMBUS_JWT_ACCESS_TOKEN -u NIMBUS_BEARER_TOKEN -u NIMBUS_REFRESH_TOKEN NIMBUS_CTL_BIN='${WORK}/fake-ctl-bin' bash '${WRAP}' >/dev/null 2>&1"
 
+# Lock identity: owner label, worktree, and host are recorded and shown.
+reg unlock vmop-e2e-a >/dev/null 2>&1 || true
+reg lock vmop-e2e-a --owner smoke-runner >/dev/null
+check "lock records owner label, worktree, host and timestamps" \
+    bash -c "jq -e '.owner==\"smoke-runner\" and (.worktree|length>0) and (.host|length>0) and .acquired_at>0 and .expires_at>.acquired_at' '${VMOP_NIMBUS_HOME}/locks/vmop-e2e-a/owner.json' >/dev/null"
+
+check "lock-info shows who holds the lock" \
+    bash -c "bash '${REG}' lock-info vmop-e2e-a | grep -q 'owner:    smoke-runner'"
+
+check "refused lock names the holder and how to reset it" \
+    bash -c "out=\$(VMOP_NIMBUS_SESSION=session-b bash '${REG}' lock vmop-e2e-a 2>&1); grep -q 'unlock vmop-e2e-a --force' <<< \"\$out\""
+
+check "refused lock message includes the holder owner label" \
+    bash -c "out=\$(VMOP_NIMBUS_SESSION=session-b bash '${REG}' lock vmop-e2e-a 2>&1); grep -q 'smoke-runner' <<< \"\$out\""
+
+check "holder re-locking extends the lease instead of failing" \
+    bash -c "before=\$(jq .expires_at '${VMOP_NIMBUS_HOME}/locks/vmop-e2e-a/owner.json'); sleep 1; bash '${REG}' lock vmop-e2e-a --ttl-hours 8 >/dev/null; after=\$(jq .expires_at '${VMOP_NIMBUS_HOME}/locks/vmop-e2e-a/owner.json'); test \$after -gt \$before"
+
+check "--force reset releases an abandoned lock and reports the displaced holder" \
+    bash -c "out=\$(VMOP_NIMBUS_SESSION=session-b bash '${REG}' unlock vmop-e2e-a --force 2>&1); grep -q 'force-releasing lock held by' <<< \"\$out\" && test ! -d '${VMOP_NIMBUS_HOME}/locks/vmop-e2e-a'"
+
 echo
 echo "passed: ${PASS}  failed: ${FAIL}"
 [[ "${FAIL}" -eq 0 ]]

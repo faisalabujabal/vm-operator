@@ -19,8 +19,15 @@
 #   list                              Registered testbeds, expiry, lock holder
 #   info <name>                       Full cached entry as JSON
 #   refresh [<name>]                  Re-read expiry from Nimbus for one/all
-#   lock <name> [--ttl-hours N]       Take the E2E lock (fails if held)
-#   unlock <name> [--force]           Release the lock (owner only w/o --force)
+#   lock <name> [--owner LABEL] [--ttl-hours N]
+#                                     Take the lock, or extend it if this
+#                                     session already holds it. Refusals show
+#                                     the holder's owner, worktree, and age.
+#   lock-info <name>                  Who holds the lock, from where, and since
+#   unlock <name> [--force]           Release (owner only). --force resets an
+#                                     abandoned lock and prints the displaced
+#                                     holder. Expired locks are also reclaimed
+#                                     automatically by the next lock.
 #   set-version <name> KEY=VALUE...   Record deployed versions, e.g.
 #                                     vm_operator_image=..., crds=...
 #   renew-due [--dry-run]             Extend leases of testbeds inside the
@@ -229,40 +236,88 @@ cmd_refresh() {
     done
 }
 
+# Who is asking: a label for the service or task, plus where it runs. Stored
+# in the lock so anyone who finds it locked knows whom to ask.
+_owner_context() {
+    local top branch
+    top="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+    branch="$(git branch --show-current 2>/dev/null || true)"
+    jq -n --arg wt "${top}" --arg br "${branch}" --arg host "$(hostname -s)" \
+        '{worktree:$wt, branch:$br, host:$host}'
+}
+
+# Human-readable description of a lock file.
+_describe_lock() {
+    local f="$1" now; now="$(_now)"
+    jq -r --argjson now "${now}" '
+        "owner:    \(.owner // "unknown")",
+        "session:  \(.session)",
+        "worktree: \(.worktree // "unknown") (\(.branch // "no branch"))",
+        "host:     \(.host // "unknown")",
+        "acquired: \(.acquired_at)",
+        "expires:  \(.expires_at)",
+        "age:      \((($now - .acquired_at) / 60) | floor) min"' "${f}" \
+    | while IFS= read -r line; do
+        case "${line}" in
+            acquired:*|expires:*) printf '%s %s\n' "${line%%:*}:" "$(_fmt_epoch "${line##* }")" ;;
+            *) printf '%s\n' "${line}" ;;
+        esac
+      done
+}
+
 cmd_lock() {
     local name="$1"; shift
-    local ttl_hours="${DEFAULT_LOCK_TTL_HOURS}"
+    local ttl_hours="${DEFAULT_LOCK_TTL_HOURS}" owner=""
     while (($#)); do
         case "$1" in
             --ttl-hours) ttl_hours="$2"; shift 2 ;;
+            --owner)     owner="$2"; shift 2 ;;
             *) _die "unknown option: $1" ;;
         esac
     done
     _require_registered "${name}"
     mkdir -p "${LOCKS_DIR}"
 
-    local dir="${LOCKS_DIR}/${name}" now session
+    local dir="${LOCKS_DIR}/${name}" now session ctx
     now="$(_now)"; session="$(_session)"
+    [[ -n "${owner}" ]] || owner="$(basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)")"
+    ctx="$(_owner_context)"
 
     if ! mkdir "${dir}" 2>/dev/null; then
         local holder expires
         holder="$(jq -r .session "${dir}/owner.json" 2>/dev/null || echo unknown)"
         expires="$(jq -r .expires_at "${dir}/owner.json" 2>/dev/null || echo 0)"
         if [[ "${holder}" == "${session}" ]]; then
-            echo "Already locked by this session"
+            # Same session asking again: extend the lease instead of failing.
+            jq --argjson exp "$((now + ttl_hours * 3600))" '.expires_at=$exp' \
+                "${dir}/owner.json" > "${dir}/owner.json.tmp" && mv "${dir}/owner.json.tmp" "${dir}/owner.json"
+            printf 'Lock held by this session; extended until %s\n' "$(_fmt_epoch "$((now + ttl_hours * 3600))")"
             return 0
         fi
         if (( now < expires )); then
-            _die "'${name}' is locked by ${holder} until $(_fmt_epoch "${expires}")"
+            _warn "'${name}' is locked:"
+            _describe_lock "${dir}/owner.json" >&2
+            _die "wait for release, or ask the owner. Reset only if it is abandoned: unlock ${name} --force"
         fi
         _warn "stale lock held by ${holder} (expired $(_fmt_epoch "${expires}")); taking over"
         rm -rf "${dir}"
         mkdir "${dir}" 2>/dev/null || _die "lost lock race for '${name}'; retry"
     fi
 
-    jq -n --arg s "${session}" --argjson now "${now}" --argjson exp "$((now + ttl_hours * 3600))" \
-        '{session:$s, acquired_at:$now, expires_at:$exp}' > "${dir}/owner.json"
-    printf 'Locked %s until %s\n' "${name}" "$(_fmt_epoch "$((now + ttl_hours * 3600))")"
+    jq -n --arg s "${session}" --arg o "${owner}" --argjson ctx "${ctx}" \
+        --argjson now "${now}" --argjson exp "$((now + ttl_hours * 3600))" \
+        '{session:$s, owner:$o, worktree:$ctx.worktree, branch:$ctx.branch, host:$ctx.host,
+          acquired_at:$now, expires_at:$exp}' > "${dir}/owner.json"
+    printf 'Locked %s as "%s" until %s\n' "${name}" "${owner}" "$(_fmt_epoch "$((now + ttl_hours * 3600))")"
+}
+
+cmd_lock_info() {
+    local name="$1"
+    if [[ ! -f "${LOCKS_DIR}/${name}/owner.json" ]]; then
+        echo "'${name}' is not locked"
+        return 0
+    fi
+    _describe_lock "${LOCKS_DIR}/${name}/owner.json"
 }
 
 cmd_unlock() {
@@ -272,6 +327,11 @@ cmd_unlock() {
     local holder; holder="$(jq -r .session "${dir}/owner.json" 2>/dev/null || echo unknown)"
     if [[ "${holder}" != "$(_session)" && "${force}" != "--force" ]]; then
         _die "'${name}' is held by ${holder}; use --force to release anyway"
+    fi
+    if [[ "${holder}" != "$(_session)" ]]; then
+        # Forced release: record who was displaced so it is visible in the log.
+        _warn "force-releasing lock held by:"
+        _describe_lock "${dir}/owner.json" >&2
     fi
     rm -rf "${dir}"
     printf 'Unlocked %s\n' "${name}"
@@ -343,6 +403,7 @@ main() {
         info)        cmd_info "${1:?name required}" ;;
         refresh)     cmd_refresh "${1:-}" ;;
         lock)        cmd_lock "${1:?name required}" "${@:2}" ;;
+        lock-info)   cmd_lock_info "${1:?name required}" ;;
         unlock)      cmd_unlock "${1:?name required}" "${2:-}" ;;
         set-version) cmd_set_version "${1:?name required}" "${@:2}" ;;
         renew-due)   cmd_renew_due "${1:-}" ;;

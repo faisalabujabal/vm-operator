@@ -50,8 +50,15 @@ Let `R=hack/e2e/nimbus/testbed-registry.sh` from the repo root.
 3. **Renew if due.** `$R renew-due` extends any lease within the 7-day window
    to 14 days from now. Run `$R renew-due --dry-run` to preview. Testbeds
    outside the window are left alone.
-4. **Lock.** `$R lock <name> --ttl-hours 4`. If it is refused, report who
-   holds the lock and when it expires, and stop. Do not force it.
+4. **Lock.** `$R lock <name> --owner <service-or-task> --ttl-hours 4`. The
+   lock records the owner label, worktree, branch, host, and timestamps. If it
+   is refused, report the holder shown in the message and stop. Do not force
+   it. `$R lock-info <name>` shows the holder at any time. Holding the lock
+   for a long run: re-run `lock` from the same session to extend it.
+   A lock whose TTL has passed is reclaimed automatically. For an abandoned
+   lock that has not expired, the user can reset it with
+   `$R unlock <name> --force`, which prints the displaced holder first. Ask
+   the user before running that.
 5. **Set up the environment.**
    `eval "$(hack/e2e/setup-testbed-env.sh <testbedInfo.json> --e2e)"`
    Use the `testbed_info` path from `$R info <name>`. This exports `KUBECONFIG`,
